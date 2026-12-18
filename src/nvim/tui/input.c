@@ -719,6 +719,25 @@ static void handle_unknown_csi(TermInput *input, const TermKeyKey *key)
     }
     break;
   case 't':
+    if (nparams == 3 && initial == 0) {
+      // Prototype: the cell size in pixels (reply to CSI 16 t: CSI 6;h;w t),
+      // forwarded as TermResponse, for pictures sized to the text.
+      int args3[3];
+      for (size_t i = 0; i < ARRAY_SIZE(args3); i++) {
+        if (termkey_interpret_csi_param(params[i], &args3[i], NULL, NULL) != TERMKEY_RES_KEY) {
+          return;
+        }
+      }
+      if (args3[0] == 6) {
+        MAXSIZE_TEMP_ARRAY(args, 2);
+        ADD_C(args, STATIC_CSTR_AS_OBJ("termresponse"));
+        char buf[64];
+        int len = snprintf(buf, sizeof buf, "\x1b[6;%d;%dt", args3[1], args3[2]);
+        ADD_C(args, STRING_OBJ(((String){ .data = buf, .size = (size_t)len })));
+        rpc_send_event(ui_client_channel_id, "nvim_ui_term_event", args);
+      }
+      break;
+    }
     if (nparams == 5) {
       // We only care about the first 3 parameters, and we ignore subparameters
       int args[3];

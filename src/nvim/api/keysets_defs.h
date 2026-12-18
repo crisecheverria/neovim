@@ -298,6 +298,7 @@ typedef struct {
   Boolean update;
   String url;
   String font;
+  Integer fontsize;  // Prototype: from hl_attr_define only (see dict2hlattrs())
 } Dict(highlight);
 
 typedef struct {
@@ -425,6 +426,7 @@ typedef struct {
   HLGroupID cursorline_hl_group;
   Union(String, Boolean) conceal;
   String conceal_lines;
+  Integer line_fontsize;  // Prototype: see decor_line_fontsize().
   Boolean spell;
   Boolean ui_watched;
   Boolean undo_restore;

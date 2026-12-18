@@ -887,6 +887,14 @@ void validate_cursor_col(win_T *wp)
 
   colnr_T col = cursor_disp_vcol(wp);
   colnr_T off = win_col_off(wp);
+  const int scale = win_line_scale(wp, wp->w_cursor.lnum);
+  if (scale > 1) {
+    // Prototype: a scaled line, as in curs_columns().
+    const int narrow = (wp->w_view_width - off) / scale;
+    wp->w_wcol = off + (col % narrow) * scale;
+    wp->w_valid |= VALID_WCOL;
+    return;
+  }
   col += off;
   int width = wp->w_view_width - off + win_col_off2(wp);
 
@@ -988,6 +996,15 @@ void curs_columns(win_T *wp, int may_scroll)
     } else {
       wp->w_wrow = wp->w_view_height - 1 - wp->w_empty_rows;
     }
+  } else if (wp->w_p_wrap && wp->w_view_width != 0 && !wp->w_cline_folded
+             && win_line_scale(wp, wp->w_cursor.lnum) > 1) {
+    // Prototype: a scaled line. Its text wraps at 1/scale of the width and
+    // each character cell is a scale x scale block.
+    const int scale = win_line_scale(wp, wp->w_cursor.lnum);
+    const int narrow = width1 / scale;
+    n = cursor_col / narrow;
+    wp->w_wrow += n * scale;
+    wp->w_wcol = extra + (cursor_col - n * narrow) * scale;
   } else if (wp->w_p_wrap && wp->w_view_width != 0) {
     width2 = width1 + win_col_off2(wp);
 

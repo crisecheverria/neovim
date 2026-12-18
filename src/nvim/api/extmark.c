@@ -628,6 +628,14 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
     hl.flags |= kSHConcealCont;
   }
 
+  int line_fontsize = 0;
+  if (HAS_KEY(opts, set_extmark, line_fontsize)) {
+    VALIDATE_RANGE(opts->line_fontsize >= 1 && opts->line_fontsize <= 7, "line_fontsize", {
+      goto error;
+    });
+    line_fontsize = (int)opts->line_fontsize;
+  }
+
   if (HAS_KEY(opts, set_extmark, conceal_lines)) {
     hl.flags |= kSHConcealLines;
     has_hl = true;
@@ -883,6 +891,15 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       if (sign.number_hl_id || sign.line_hl_id || sign.cursorline_hl_id) {
         decor_flags |= MT_FLAG_DECOR_SIGNHL;
       }
+    }
+
+    if (line_fontsize > 1) {
+      DecorSignHighlight fs = DECOR_SIGN_HIGHLIGHT_INIT;
+      fs.flags = kSHLineFontsize;
+      fs.fontsize = line_fontsize;
+      fs.next = decor_indexed;
+      decor_indexed = decor_put_sh(fs);
+      decor_line_fontsize_used = true;
     }
 
     if (has_hl_multiple) {

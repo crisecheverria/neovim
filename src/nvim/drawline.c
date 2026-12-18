@@ -131,6 +131,18 @@ typedef struct {
 
 #include "drawline.c.generated.h"
 
+// Prototype: drawing a line with a text scale (win_line_scale()) > 1. The
+// line is drawn by win_line_impl() as if the window's text area were 1/scale
+// as wide and each screen row one "narrow" row; put_scaled_linebuf() turns
+// each narrow row into `scale` screen rows, every character cell into a
+// scale x scale block: its character with the fontsize attribute in the
+// top-left cell, NUL in the others (see HlAttrs.fontsize).
+static int draw_scale = 1;
+static int draw_scale_startrow = 0;  ///< first screen row of the line
+static int draw_scale_width = 0;  ///< the window's real w_view_width
+static int draw_scale_coloff = 0;  ///< columns before the text: not scaled
+
+
 static char *extra_buf = NULL;
 static size_t extra_buf_size = 0;
 
@@ -1240,8 +1252,8 @@ static const char *win_line_skip_columns(win_T *wp, winlinevars_T *wlv, char **l
 ///                            or explicitly return `false`.
 ///
 /// @return             the number of last row the line occupies.
-int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, bool concealed,
-             spellvars_T *spv, foldinfo_T foldinfo)
+static int win_line_impl(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows,
+                         bool concealed, spellvars_T *spv, foldinfo_T foldinfo)
 {
   GridView *grid = &wp->w_grid;       // grid specific to the window
   const int view_width = wp->w_view_width;
@@ -2990,7 +3002,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
 
     // At end of the text line.
     if (mb_schar == NUL) {
-      if (in_curline && wlv.col >= view_width) {
+      if (in_curline && wlv.col >= view_width && draw_scale == 1) {
         // A full last row has no next row for the cursor (see plines_win_nofold()).
         wp->w_wcol = MIN(wp->w_wcol, view_width - 1);
       }
@@ -3439,6 +3451,95 @@ end_check:
   return wlv.row;
 }
 
+/// Prototype: narrow row `vrow` in linebuf, up to `endcol`, put as
+/// `draw_scale` screen rows.
+static void put_scaled_linebuf(win_T *wp, int vrow, int endcol, int bg_attr)
+{
+  const int scale = draw_scale;
+  const int width = draw_scale_width;
+  const int off = MIN(draw_scale_coloff, endcol);
+  // The blank cells after the text are scaled too: Kitty draws the cursor
+  // as big as the cell it is on, so a cursor after the text is full size.
+  const int text_end = MIN(endcol, wp->w_view_width);
+  const int n = MAX(text_end, wp->w_view_width);
+
+  schar_T *chars = xmalloc((size_t)MAX(n, 1) * sizeof(*chars));
+  sattr_T *attrs = xmalloc((size_t)MAX(n, 1) * sizeof(*attrs));
+  colnr_T *vcols = xmalloc((size_t)MAX(n, 1) * sizeof(*vcols));
+  memcpy(chars, linebuf_char, (size_t)text_end * sizeof(*chars));
+  memcpy(attrs, linebuf_attr, (size_t)text_end * sizeof(*attrs));
+  memcpy(vcols, linebuf_vcol, (size_t)text_end * sizeof(*vcols));
+  for (int i = text_end; i < n; i++) {
+    chars[i] = schar_from_ascii(' ');
+    attrs[i] = 0;
+    vcols[i] = -1;
+  }
+  const int real_end = MIN(off + (n - off) * scale, width);
+
+  for (int r = 0; r < scale; r++) {
+    for (int c = 0; c < off; c++) {
+      linebuf_char[c] = r == 0 ? chars[c] : schar_from_ascii(' ');
+      linebuf_attr[c] = attrs[c];
+      linebuf_vcol[c] = vcols[c];
+    }
+    for (int i = off; i < n; i++) {
+      const int attr = hl_attr_with_fontsize(attrs[i], scale);
+      const int base = off + (i - off) * scale;
+      for (int k = 0; k < scale && base + k < width; k++) {
+        linebuf_char[base + k] = (r == 0 && k == 0) ? chars[i] : NUL;
+        linebuf_attr[base + k] = attr;
+        linebuf_vcol[base + k] = vcols[i];
+      }
+    }
+    int row = draw_scale_startrow + (vrow - draw_scale_startrow) * scale + r;
+    int coloff = 0;
+    ScreenGrid *g = grid_adjust(&wp->w_grid, &row, &coloff);
+    grid_put_linebuf(g, row, coloff, 0, real_end, width, bg_attr, 0, -1, 0);
+  }
+
+  xfree(chars);
+  xfree(attrs);
+  xfree(vcols);
+}
+
+/// Display line "lnum" of window "wp" on the screen: win_line_impl(), and
+/// for a line with a text scale (prototype) the narrow drawing expanded.
+int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, bool concealed,
+             spellvars_T *spv, foldinfo_T foldinfo)
+{
+  int scale = 1;
+  if (!concealed && col_rows == 0 && foldinfo.fi_lines == 0
+      && !(lnum == wp->w_topline && wp->w_skipcol > 0)) {
+    scale = win_line_scale(wp, lnum);
+    if (scale > 1 && win_get_fill(wp, lnum) > 0) {
+      scale = 1;  // filler lines above it are drawn by win_line_impl(): not scaled yet
+    }
+  }
+  if (scale == 1) {
+    return win_line_impl(wp, lnum, startrow, endrow, col_rows, concealed, spv, foldinfo);
+  }
+
+  const int vrows = (endrow - startrow) / scale;
+  if (vrows < 1) {
+    return endrow + 1;  // doesn't fit
+  }
+  const int width = wp->w_view_width;
+  draw_scale = scale;
+  draw_scale_startrow = startrow;
+  draw_scale_width = width;
+  draw_scale_coloff = win_col_off(wp);
+  wp->w_view_width = draw_scale_coloff + (width - draw_scale_coloff) / scale;
+  int row = win_line_impl(wp, lnum, startrow, startrow + vrows, 0, concealed, spv, foldinfo);
+  wp->w_view_width = width;
+  draw_scale = 1;
+
+  row = startrow + (row - startrow) * scale;
+  if (wp == curwin && lnum == wp->w_cursor.lnum) {
+    curwin->w_cline_height = row - startrow;
+  }
+  return row;
+}
+
 /// Call grid_put_linebuf() using values from "wlv".
 /// Also takes care of putting "<<<" on the first line for 'smoothscroll'
 /// when 'showbreak' is not set.
@@ -3449,6 +3550,11 @@ static void wlv_put_linebuf(win_T *wp, const winlinevars_T *wlv, int endcol, boo
                             int bg_attr, int flags)
 {
   GridView *grid = &wp->w_grid;
+
+  if (draw_scale > 1) {
+    put_scaled_linebuf(wp, wlv->row, endcol, bg_attr);
+    return;
+  }
 
   int startcol = 0;
   int clear_width = clear_end ? wp->w_view_width : endcol;

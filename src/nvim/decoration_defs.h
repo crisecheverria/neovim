@@ -63,6 +63,7 @@ enum {
   kSHConcealLines = 128,
   kSHConcealOff = 256,
   kSHConcealCont = 512,  ///< Continuation of a conceal range: no replacement at its start.
+  kSHLineFontsize = 1024,  ///< Prototype: the line's text scale, in DecorSignHighlight.fontsize.
 };
 
 typedef struct {
@@ -88,6 +89,7 @@ typedef struct {
   int cursorline_hl_id;
   uint32_t next;
   const char *url;
+  int fontsize;  ///< Prototype: with kSHLineFontsize, the line's text scale.
 } DecorSignHighlight;
 
 #define DECOR_SIGN_HIGHLIGHT_INIT { 0, DECOR_PRIORITY_BASE, 0, { 0, 0 }, NULL, 0, 0, 0, 0, \

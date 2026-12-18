@@ -696,6 +696,12 @@ int hl_combine_attr(int char_attr, int prim_attr)
     new_en.hl_blend = prim_aep.hl_blend;
   }
 
+  // Prototype: a text scale on top wins, as a color would (a window's
+  // background combined under a scaled cell must not drop the scale).
+  if (prim_aep.fontsize > 0) {
+    new_en.fontsize = prim_aep.fontsize;
+  }
+
   if ((new_en.url == -1) && (prim_aep.url >= 0)) {
     new_en.url = prim_aep.url;
   }
@@ -918,6 +924,15 @@ static int hl_cterm2rgb_color(int nr)
   return (r << 16) + (g << 8) + b;
 }
 
+/// Prototype: `attr` with text scale `fontsize` (see HlAttrs.fontsize).
+int hl_attr_with_fontsize(int attr, int fontsize)
+{
+  HlAttrs at = syn_attr2entry(attr);
+  at.fontsize = fontsize;
+  return get_attr_entry((HlEntry){ .attr = at, .kind = kHlCombine, .id1 = attr,
+                                   .id2 = -fontsize });
+}
+
 /// Get highlight attributes for a attribute code
 HlAttrs syn_attr2entry(int attr)
 {
@@ -1051,6 +1066,10 @@ void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short
     const char *font = hl_get_font(ae.font);
     if (font != NULL) {
       PUT_C(*hl, "font", STRING_OBJ(cstr_as_string(font)));
+    }
+
+    if (ae.fontsize > 1) {
+      PUT_C(*hl, "fontsize", INTEGER_OBJ(ae.fontsize));
     }
   } else {
     if (ae.cterm_fg_color != 0) {
@@ -1245,6 +1264,13 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
     font = (str.size > 0 && STRICMP(str.data, "NONE") != 0) ? hl_add_font_idx(str.data) : -1;
   }
   hlattrs.font = font;
+
+  // Prototype: the text scale comes to a UI client in hl_attr_define (only
+  // the UI client calls this without link_id). From nvim_set_hl() it would
+  // draw text bigger without the rows it needs: not taken there yet.
+  if (link_id == NULL && HAS_KEY_X(dict, fontsize)) {
+    hlattrs.fontsize = (int32_t)dict->fontsize;
+  }
 
   return hlattrs;
 #undef HAS_KEY_X

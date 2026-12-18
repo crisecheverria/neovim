@@ -1185,16 +1185,32 @@ int plines_win_nofill(win_T *wp, linenr_T lnum, bool limit_winheight)
   return lines;
 }
 
+/// Prototype: the text scale of buffer line "lnum" in window "wp": a line
+/// with scale S wraps at 1/S of the text width and each of its screen rows
+/// takes S rows. 1 without 'wrap', or when the window is too narrow.
+int win_line_scale(win_T *wp, linenr_T lnum)
+{
+  if (!decor_line_fontsize_used || !wp->w_p_wrap || wp->w_view_width == 0) {
+    return 1;
+  }
+  int scale = decor_line_fontsize(wp, lnum - 1);
+  if (scale > 1 && (wp->w_view_width - win_col_off(wp)) / scale < 1) {
+    return 1;
+  }
+  return scale;
+}
+
 /// Get number of window lines physical line "lnum" will occupy in window "wp".
 /// Does not care about folding, 'wrap' or filler lines.
 int plines_win_nofold(win_T *wp, linenr_T lnum)
 {
+  const int scale = win_line_scale(wp, lnum);
   CharsizeArg csarg;
   ConcealSpans spans;
   CSType const cstype = init_charsize_arg_extconceal(&csarg, wp, lnum, &spans);
   if (*csarg.line == NUL && csarg.virt_row < 0) {
     kv_destroy(spans);
-    return 1;  // be quick for an empty line
+    return scale;  // be quick for an empty line
   }
 
   int64_t col;
@@ -1212,16 +1228,16 @@ int plines_win_nofold(win_T *wp, linenr_T lnum)
   }
 
   // Add column offset for 'number', 'relativenumber' and 'foldcolumn'.
-  int width = wp->w_view_width - win_col_off(wp);
+  int width = (wp->w_view_width - win_col_off(wp)) / scale;
   if (width <= 0) {
     return 32000;  // bigger than the number of screen lines
   }
   if (col <= width) {
-    return 1;
+    return scale;
   }
   col -= width;
   width += win_col_off2(wp);
-  const int64_t lines = (col + (width - 1)) / width + 1;
+  const int64_t lines = ((col + (width - 1)) / width + 1) * scale;
   return (lines > 0 && lines <= INT_MAX) ? (int)lines : INT_MAX;
 }
 
@@ -1281,16 +1297,17 @@ int plines_win_col(win_T *wp, linenr_T lnum, long column)
   kv_destroy(spans);
 
   // Add column offset for 'number', 'relativenumber', 'foldcolumn', etc.
-  int width = wp->w_view_width - win_col_off(wp);
+  const int scale = win_line_scale(wp, lnum);
+  int width = (wp->w_view_width - win_col_off(wp)) / scale;
   if (width <= 0) {
     return 9999;
   }
 
-  lines += 1;
+  int rows = 1;
   if (col > width) {
-    lines += (col - width) / (width + win_col_off2(wp)) + 1;
+    rows += (col - width) / (width + win_col_off2(wp)) + 1;
   }
-  return lines;
+  return lines + rows * scale;
 }
 
 /// Get the number of screen lines buffer line "lnum" will take in window "wp".

@@ -103,6 +103,9 @@ typedef struct {
 } DecorState;
 
 EXTERN DecorState decor_state INIT( = { 0 });
+/// Prototype: whether any `line_fontsize` mark was ever set; until then
+/// decor_line_fontsize() returns at once.
+EXTERN bool decor_line_fontsize_used INIT( = false);
 // TODO(bfredl): These should maybe be per-buffer, so that all resources
 // associated with a buffer can be freed when the buffer is unloaded.
 EXTERN kvec_t(DecorSignHighlight) decor_items INIT( = KV_INITIAL_VALUE);

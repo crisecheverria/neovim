@@ -130,7 +130,7 @@ void decor_redraw_sh(buf_T *buf, int row1, int row2, DecorSignHighlight sh)
       }
     }
   }
-  if (sh.flags & kSHConcealLines) {
+  if (sh.flags & (kSHConcealLines | kSHLineFontsize)) {
     FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
       // TODO(luukvbaal): redraw only unconcealed lines, and scroll lines below
       // it up or down. Also when opening/closing a fold.
@@ -990,6 +990,40 @@ bool decor_conceal_line(win_T *wp, int row, bool check_cursor)
 
   decor_providers_invoke_conceal(wp, row, true);
   return decor_row_has_mark(wp, row, kMTMetaConcealLines, MT_FLAG_DECOR_CONCEAL_LINES);
+}
+
+/// Prototype: the text scale of line `row` (0-based) in `wp`: the largest
+/// `line_fontsize` of the marks starting on it, else 1.
+int decor_line_fontsize(win_T *wp, int row)
+{
+  if (!decor_line_fontsize_used || row < 0 || row >= wp->w_buffer->b_ml.ml_line_count) {
+    return 1;
+  }
+  MarkTree *const tree = wp->w_buffer->b_marktree;
+  MarkTreeIter itr[1];
+  if (!marktree_itr_get(tree, row, 0, itr)) {
+    return 1;
+  }
+  int size = 1;
+  while (itr->x) {
+    MTKey mark = marktree_itr_current(itr);
+    if (mark.pos.row != row) {
+      break;
+    }
+    if (!mt_end(mark) && !mt_invalid(mark) && (mark.flags & MT_FLAG_DECOR_EXT)
+        && ns_in_win(mark.ns, wp)) {
+      uint32_t idx = mark.decor_data.ext.sh_idx;
+      while (idx != DECOR_ID_INVALID) {
+        DecorSignHighlight *sh = &kv_A(decor_items, idx);
+        if (sh->flags & kSHLineFontsize) {
+          size = MAX(size, sh->fontsize);
+        }
+        idx = sh->next;
+      }
+    }
+    marktree_itr_next(tree, itr);
+  }
+  return size;
 }
 
 /// @return whether a window may have folded or concealed lines

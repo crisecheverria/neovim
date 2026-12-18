@@ -139,6 +139,7 @@ struct TUIData {
   bool can_set_title;
   bool can_set_underline_color;
   bool can_resize_screen;
+  bool text_sizing;  ///< Prototype: kitty's text sizing protocol (OSC 66)
   bool stopped;
   int width;
   int height;
@@ -544,6 +545,9 @@ static void terminfo_start(TUIData *tui)
   bool screen = terminfo_is_term_family(term, "screen");
   bool tmux = terminfo_is_term_family(term, "tmux") || os_env_exists("TMUX", true);
   tui->screen_or_tmux = screen || tmux;
+  // Prototype: kitty, not through tmux. Detection by query is still to do.
+  tui->text_sizing = !tmux && (terminfo_is_term_family(term, "xterm-kitty")
+                               || os_env_exists("KITTY_WINDOW_ID", true));
 
   // truecolor support must be checked before patching/augmenting terminfo
   tui->rgb = term_has_truecolor(tui, colorterm);
@@ -1076,6 +1080,17 @@ static void print_cell(TUIData *tui, char *buf, sattr_T attr)
     final_column_wrap(tui);
   }
   update_attrs(tui, attr);
+  const int fontsize = kv_A(tui->attrs, (size_t)attr).fontsize;
+  if (fontsize > 1 && tui->text_sizing && *buf != NUL) {
+    // Prototype: the top-left cell of a fontsize x fontsize block. The
+    // terminal moves the cursor past the block: put it again before the next.
+    out_printf(tui, 32, "\x1b]66;s=%d;", fontsize);
+    out(tui, buf, strlen(buf));
+    out(tui, S_LEN("\a"));
+    grid->col++;
+    grid->row = -1;
+    return;
+  }
   out(tui, buf, strlen(buf));
   grid->col++;
   if (tui->immediate_wrap_after_last_column) {
@@ -1248,6 +1263,20 @@ static void print_spaces(TUIData *tui, int width)
 static void print_cell_at_pos(TUIData *tui, int row, int col, UCell *cell, bool is_doublewidth)
 {
   UGrid *grid = &tui->grid;
+
+  const int fontsize = kv_A(tui->attrs, (size_t)cell->attr).fontsize;
+  if (fontsize > 1) {
+    if (cell->data == NUL) {
+      if (tui->text_sizing) {
+        return;  // Prototype: inside a scaled block, drawn by its top-left cell.
+      }
+      // Without text sizing the block's other cells are blank.
+      cursor_goto(tui, row, col);
+      print_cell(tui, " ", cell->attr);
+      return;
+    }
+    is_doublewidth = false;  // its NUL neighbor is the block, not a wide char's half
+  }
 
   if (grid->row == -1 && cell->data == NUL) {
     // If cursor needs repositioning and there is nothing to print, don't move cursor.

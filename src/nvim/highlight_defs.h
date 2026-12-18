@@ -46,6 +46,10 @@ typedef struct {
   int32_t hl_blend;
   int32_t url;
   int32_t font;
+  /// Prototype: text scale. A cell with fontsize S > 1 is the top-left of an
+  /// S x S block (rows x cells per character cell); the block's other cells
+  /// are empty (NUL), like the right half of a double-width character.
+  int32_t fontsize;
 } HlAttrs;
 
 #define HLATTRS_INIT (HlAttrs) { \
@@ -59,6 +63,7 @@ typedef struct {
   .hl_blend = -1, \
   .url = -1, \
   .font = -1, \
+  .fontsize = 0, \
 }
 
 /// Values for index in highlight_attr[].
@@ -181,4 +186,4 @@ typedef struct {
 #define COLOR_ITEM_INITIALIZER { .attr_id = -1, .link_id = -1, .version = -1, \
                                  .is_default = false, .link_global = false }
 
-enum { HLATTRS_DICT_SIZE = 24, };
+enum { HLATTRS_DICT_SIZE = 25, };
