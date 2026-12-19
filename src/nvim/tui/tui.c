@@ -33,6 +33,9 @@
 #include "nvim/mbyte.h"
 #include "nvim/memory.h"
 #include "nvim/msgpack_rpc/channel.h"
+#ifndef MSWIN
+# include <sys/ioctl.h>
+#endif
 #include "nvim/os/input.h"
 #include "nvim/os/os.h"
 #include "nvim/os/os_defs.h"
@@ -70,6 +73,27 @@
 typedef struct {
   int top, bot, left, right;
 } Rect;
+
+/// Smooth scrolling (prototype), with kitty's detailed mouse events (mode 5523)
+/// and smooth scroll regions (OSC 2254). One region, the window under the
+/// pointer: pixel scrolls inside a row only move the region's offset; a scroll
+/// that brings in a new row asks the server to scroll that window by whole rows
+/// (nvim__scroll_at) and its grid_scroll is then sent as a region scroll in
+/// place of the usual line scroll. When scrolling stops, the offset settles
+/// back to zero, so everything else sees a normal screen.
+typedef struct {
+  bool supported;  ///< the terminal has mode 5523
+  bool defined;  ///< region 1 is defined, at top..bot x left..right (inclusive)
+  int top, bot, left, right;
+  int cell_h;  ///< cell height in pixels, 0 if unknown
+  int offset;  ///< the region's offset in pixels (r in kitty's spec)
+  bool pending;  ///< waiting for the server to scroll by pend_rows
+  int pend_rows, pend_px, pend_offset, pend_row, pend_col;
+  uint64_t pend_since;
+  int queued_px;  ///< pixels scrolled while pending
+  int edge;  ///< 1 or -1: the server could not scroll that way (end or start of the buffer)
+  uv_timer_t timer;  ///< settles the offset when scrolling stops
+} SmoothScroll;
 
 struct TUIData {
   Loop *loop;
@@ -147,6 +171,7 @@ struct TUIData {
   int url;  ///< Index of URL currently being printed, if any
   StringBuilder urlbuf;  ///< Re-usable buffer for writing OSC 8 control sequences
   Arena ti_arena;
+  SmoothScroll ss;
 };
 
 typedef enum {
@@ -189,6 +214,8 @@ void tui_start(TUIData **tui_p, int *width, int *height, char **term, bool *rgb)
 
   uv_timer_init(&tui->loop->uv, &tui->startup_delay_timer);
   tui->startup_delay_timer.data = tui;
+  uv_timer_init(&tui->loop->uv, &tui->ss.timer);
+  tui->ss.timer.data = tui;
   uv_timer_start(&tui->startup_delay_timer, after_startup_cb, 100, 0);
 
   *tui_p = tui;
@@ -277,6 +304,12 @@ void tui_handle_term_mode(TUIData *tui, TermMode mode, TermModeState state)
       break;
     case kTermModeLeftAndRightMargins:
       tui->has_left_and_right_margin_mode = true;
+      break;
+    case kTermModeDetailedMouse:
+      tui->ss.supported = true;
+      if (tui->mouse_enabled) {
+        tui_set_term_mode(tui, kTermModeDetailedMouse, true);
+      }
       break;
     default:
       break;
@@ -592,6 +625,7 @@ static void terminfo_start(TUIData *tui)
     tui_request_term_mode(tui, kTermModeGraphemeClusters);
     tui_request_term_mode(tui, kTermModeThemeUpdates);
     tui_request_term_mode(tui, kTermModeResizeEvents);
+    tui_request_term_mode(tui, kTermModeDetailedMouse);
   }
 
   // Don't use DECRQSS in screen or tmux, as they behave strangely when receiving it.
@@ -774,6 +808,7 @@ void tui_stop(TUIData *tui, bool keep_altscreen)
   signal_watcher_stop(&tui->winch_handle);
   signal_watcher_close(&tui->winch_handle, NULL);
   uv_close((uv_handle_t *)&tui->startup_delay_timer, NULL);
+  uv_close((uv_handle_t *)&tui->ss.timer, NULL);
 }
 
 /// Callback function called when the response to the Device Attributes (DA1)
@@ -1354,6 +1389,7 @@ void tui_grid_resize(TUIData *tui, Integer g, Integer width, Integer height)
 {
   UGrid *grid = &tui->grid;
   ugrid_resize(grid, (int)width, (int)height);
+  ss_reset(tui, false);  // the terminal removes regions when it is resized
 
   // resize might not always be followed by a clear before flush
   // so clip the invalid region
@@ -1481,6 +1517,9 @@ void tui_mouse_on(TUIData *tui)
     if (tui->mouse_move_enabled) {
       tui_set_term_mode(tui, kTermModeMouseAnyEvent, true);
     }
+    if (tui->ss.supported) {
+      tui_set_term_mode(tui, kTermModeDetailedMouse, true);
+    }
     tui->mouse_enabled = true;
   }
 }
@@ -1493,6 +1532,10 @@ void tui_mouse_off(TUIData *tui)
     }
     tui_set_term_mode(tui, kTermModeMouseButtonEvent, false);
     tui_set_term_mode(tui, kTermModeMouseSGRExt, false);
+    if (tui->ss.supported) {
+      tui_set_term_mode(tui, kTermModeDetailedMouse, false);
+      ss_reset(tui, true);
+    }
     tui->mouse_enabled = false;
   }
 }
@@ -1592,6 +1635,11 @@ void tui_grid_scroll(TUIData *tui, Integer g, Integer startrow, Integer endrow, 
 
   bool fullwidth = left == 0 && right == tui->width - 1;
   bool full_screen_scroll = fullwidth && top == 0 && bot == tui->height - 1;
+
+  if (ss_grid_scroll(tui, top, bot, left, right, (int)rows)) {
+    ugrid_scroll(grid, top, bot, left, right, (int)rows);
+    return;  // the terminal moved the cells, the server draws the new rows
+  }
 
   ugrid_scroll(grid, top, bot, left, right, (int)rows);
 
@@ -1989,6 +2037,208 @@ void tui_raw_line(TUIData *tui, Integer g, Integer linerow, Integer startcol, In
     // printed immediately without an intervening newline.
     final_column_wrap(tui);
   }
+}
+
+// Smooth scrolling (prototype), see SmoothScroll.
+
+/// Forget the region; with "remove", tell the terminal too.
+static void ss_reset(TUIData *tui, bool remove)
+{
+  SmoothScroll *s = &tui->ss;
+  if (remove && s->defined) {
+    out(tui, S_LEN("\x1b]2254;a=r:i=1\x1b\\"));
+  }
+  s->defined = false;
+  s->offset = 0;
+  s->pending = false;
+  s->queued_px = 0;
+  s->edge = 0;
+  s->cell_h = 0;  // may have changed (font size), ask again
+}
+
+static int ss_cell_height(TUIData *tui)
+{
+#ifdef TIOCGWINSZ
+  struct winsize ws;
+  if (ioctl(tui->out_fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_ypixel > 0) {
+    return ws.ws_ypixel / ws.ws_row;
+  }
+#endif
+  return 0;
+}
+
+/// kitty's calculation: scrolling by "d" pixels from offset "r" moves the
+/// cells by "*rows" rows and leaves the offset "*newr".
+static void ss_calc(int r, int d, int h, int *rows, int *newr)
+{
+  int m = r - d;
+  int n = 0;
+  if (d > 0) {
+    n = m < 0 ? (-m + h - 1) / h : 0;
+  } else {
+    n = m > 0 ? -((m + h - 1) / h) : 0;
+  }
+  *rows = n;
+  *newr = m + n * h;
+}
+
+static void ss_out_scroll(TUIData *tui, int px)
+{
+  out_printf(tui, 64, "\x1b]2254;a=s:i=1:d=%d\x1b\\", px);
+}
+
+static void ss_define(TUIData *tui, int top, int bot, int left, int right)
+{
+  SmoothScroll *s = &tui->ss;
+  out_printf(tui, 96, "\x1b]2254;a=d:i=1:x=%d:y=%d:w=%d:h=%d:k=1:p=1\x1b\\",
+             left + 1, top + 1, right - left + 1, bot - top + 1);
+  s->defined = true;
+  s->top = top;
+  s->bot = bot;
+  s->left = left;
+  s->right = right;
+  s->offset = 0;
+}
+
+static bool ss_inside(SmoothScroll *s, int row, int col)
+{
+  return s->defined && row >= s->top && row <= s->bot && col >= s->left && col <= s->right;
+}
+
+/// Settle the offset back to zero (no rows move) and draw the region again,
+/// for rows the terminal kept or cut (wide or scaled characters at its edges).
+static void ss_settle(TUIData *tui)
+{
+  SmoothScroll *s = &tui->ss;
+  if (s->defined && s->offset != 0) {
+    ss_out_scroll(tui, s->offset);
+    s->offset = 0;
+    invalidate(tui, s->top, s->bot + 1, s->left, s->right + 1);
+  }
+}
+
+static void ss_start(TUIData *tui, int row, int col, int px)
+{
+  SmoothScroll *s = &tui->ss;
+  bool inside = ss_inside(s, row, col);
+  if (!inside) {
+    ss_settle(tui);
+  }
+  int rows, newr;
+  ss_calc(inside ? s->offset : 0, px, s->cell_h, &rows, &newr);
+  if (rows != 0 && (rows > 0 ? 1 : -1) == s->edge) {
+    return;  // already at that end of the buffer
+  }
+  if (rows == 0) {  // only the offset changes
+    ss_out_scroll(tui, px);
+    s->offset = newr;
+    return;
+  }
+  s->pending = true;
+  s->pend_rows = rows;
+  s->pend_px = px;
+  s->pend_offset = newr;
+  s->pend_row = row;
+  s->pend_col = col;
+  s->pend_since = os_hrtime();
+  MAXSIZE_TEMP_ARRAY(args, 4);
+  ADD_C(args, INTEGER_OBJ(0));
+  ADD_C(args, INTEGER_OBJ(row));
+  ADD_C(args, INTEGER_OBJ(col));
+  ADD_C(args, INTEGER_OBJ(rows));
+  rpc_send_event(ui_client_channel_id, "nvim__scroll_at", args);
+}
+
+static void ss_timer_cb(uv_timer_t *handle)
+{
+  TUIData *tui = handle->data;
+  tui->ss.pending = false;
+  tui->ss.queued_px = 0;
+  tui->ss.edge = 0;
+  if (tui->ss.defined && tui->ss.offset != 0) {
+    ss_settle(tui);
+    tui_flush(tui);
+  }
+}
+
+/// A pixel scroll from the terminal (detailed mouse events) at screen cell
+/// (row, col), 0-based. Positive scrolls towards the end of the buffer.
+///
+/// @return false when smooth scrolling cannot be used (caller sends keys).
+bool tui_smooth_scroll(TUIData *tui, int row, int col, int px)
+{
+  SmoothScroll *s = &tui->ss;
+  if (!s->supported || px == 0) {
+    return s->supported;
+  }
+  if (s->cell_h <= 0) {
+    s->cell_h = ss_cell_height(tui);
+    if (s->cell_h <= 0) {
+      return false;
+    }
+  }
+  uv_timer_stop(&s->timer);
+  uv_timer_start(&s->timer, ss_timer_cb, 150, 0);
+  if (s->pending && os_hrtime() - s->pend_since > 60 * 1000000) {
+    // The server did not scroll (start or end of the buffer, or it redrew
+    // the window): give up on that request, and on that direction until
+    // scrolling the other way works. Keep what was scrolled meanwhile.
+    s->pending = false;
+    s->edge = s->pend_rows > 0 ? 1 : -1;
+    px += s->queued_px;
+    s->queued_px = 0;
+  }
+  if (s->pending) {
+    s->queued_px += px;
+    return true;
+  }
+  ss_start(tui, row, col, px);
+  if (!s->pending) {
+    tui_flush(tui);
+  }
+  return true;
+}
+
+/// Called for every grid_scroll. Returns true when it is the one the pending
+/// pixel scroll asked for: it was sent to the terminal as a region scroll.
+static bool ss_grid_scroll(TUIData *tui, int top, int bot, int left, int right, int rows)
+{
+  SmoothScroll *s = &tui->ss;
+  bool overlaps = s->defined && !(bot < s->top || top > s->bot
+                                  || right < s->left || left > s->right);
+  bool match = s->pending && rows == s->pend_rows
+               && s->pend_row >= top && s->pend_row <= bot
+               && s->pend_col >= left && s->pend_col <= right;
+  if (!match) {
+    if (overlaps && s->offset != 0) {
+      // Some other scroll under the shifted region: unshift it first.
+      ss_define(tui, s->top, s->bot, s->left, s->right);
+    }
+    if (s->pending && overlaps) {
+      s->pending = false;
+      s->queued_px = 0;
+    }
+    if (overlaps) {
+      s->edge = 0;  // the window scrolled some other way
+    }
+    return false;
+  }
+  if (!s->defined || s->top != top || s->bot != bot || s->left != left || s->right != right) {
+    ss_define(tui, top, bot, left, right);
+    int n, newr;
+    ss_calc(0, s->pend_px, s->cell_h, &n, &newr);
+    s->pend_offset = newr;
+  }
+  ss_out_scroll(tui, s->pend_px);
+  s->offset = s->pend_offset;
+  s->pending = false;
+  s->edge = 0;
+  if (s->queued_px != 0) {
+    int px = s->queued_px;
+    s->queued_px = 0;
+    ss_start(tui, s->pend_row, s->pend_col, px);
+  }
+  return true;
 }
 
 static void invalidate(TUIData *tui, int top, int bot, int left, int right)

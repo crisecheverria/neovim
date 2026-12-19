@@ -64,6 +64,7 @@
 #include "nvim/memory_defs.h"
 #include "nvim/message.h"
 #include "nvim/message_defs.h"
+#include "nvim/mouse.h"
 #include "nvim/move.h"
 #include "nvim/msgpack_rpc/channel.h"
 #include "nvim/msgpack_rpc/channel_defs.h"
@@ -2629,4 +2630,25 @@ void nvim__redraw(Dict(redraw) *opts, Error *err)
 void nvim__set_restart_on_crash(String progpath, Array argv)
 {
   ui_call__set_restart_on_crash_exit(progpath, argv);
+}
+
+/// Smooth scroll (prototype): scroll the window at screen cell (row, col) of
+/// grid by "count" screen lines, down the buffer when positive. Sent by the TUI
+/// for pixel scrolling, which needs exact line counts ('mousescroll' does not
+/// apply). Keeps the cursor in view like the mouse wheel does.
+void nvim__scroll_at(Integer grid, Integer row, Integer col, Integer count)
+  FUNC_API_SINCE(15)
+{
+  int g = (int)grid;
+  int r = (int)row;
+  int c = (int)col;
+  win_T *wp = mouse_find_win_inner(&g, &r, &c);
+  if (wp == NULL || count == 0) {
+    return;
+  }
+  CtxSwitch cs = { 0 };
+  if (ctx_switch(&cs, wp, NULL, NULL, kCtxNoDisplay | kCtxKeepCwd)) {
+    scroll_redraw(count > 0, (linenr_T)(count > 0 ? count : -count));
+  }
+  ctx_restore(&cs);
 }

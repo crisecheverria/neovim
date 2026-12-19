@@ -657,6 +657,104 @@ static void handle_modereport(TermInput *input, const TermKeyKey *key)
 }
 
 /// Handle a CSI sequence from the terminal that is unrecognized by libtermkey.
+/// A parameter of a detailed mouse event: "n", or "n:1" for -n.
+static int detailed_mouse_param(TermKeyCsiParam *params, size_t nparams, size_t i)
+{
+  if (i >= nparams) {
+    return 0;
+  }
+  int arg = 0;
+  int sub[4] = { 0 };
+  size_t nsub = ARRAY_SIZE(sub);
+  if (termkey_interpret_csi_param(params[i], &arg, sub, &nsub) != TERMKEY_RES_KEY || arg < 0) {
+    return 0;
+  }
+  return nsub > 0 && sub[0] == 1 ? -arg : arg;
+}
+
+/// kitty's detailed mouse events (mode 5523, see tui_mouse_on()):
+///   CSI > type:serial ; x ; y ; px ; py ; buttons ; mods ; t ; ... M
+/// Presses, releases and motion become the usual mouse keys; scrolling in
+/// pixels goes to smooth scrolling (tui_smooth_scroll()).
+static void handle_detailed_mouse(TermInput *input, TermKeyCsiParam *params, size_t nparams)
+{
+  if (nparams < 8) {
+    return;
+  }
+  int type = detailed_mouse_param(params, nparams, 0);
+  int col = detailed_mouse_param(params, nparams, 1) - 1;
+  int row = detailed_mouse_param(params, nparams, 2) - 1;
+  int buttons = detailed_mouse_param(params, nparams, 5);
+  int mods = MAX(detailed_mouse_param(params, nparams, 6) - 1, 0);
+  if (row < 0 || col < 0) {
+    return;
+  }
+
+  char mod[16] = "";
+  snprintf(mod, sizeof mod, "%s%s%s%s", (mods & 1) ? "S-" : "", (mods & 2) ? "A-" : "",
+           (mods & 4) ? "C-" : "", (mods & 8) ? "D-" : "");
+  static const char *names[] = { "Left", "Middle", "Right", "X1", "X2" };
+  char buf[64];
+  int len = 0;
+
+  switch (type) {
+  case 1:  // press
+  case 2: {  // release
+    int button = detailed_mouse_param(params, nparams, 8);
+    if (button < 1 || button > (int)ARRAY_SIZE(names)) {
+      return;
+    }
+    len = snprintf(buf, sizeof buf, "<%s%s%s><%d,%d>", mod, names[button - 1],
+                   type == 1 ? "Mouse" : "Release", col, row);
+    break;
+  }
+  case 3:  // motion
+    if (buttons == 0) {
+      len = snprintf(buf, sizeof buf, "<%sMouseMove><%d,%d>", mod, col, row);
+    } else {
+      int button = 1;
+      while (button < (int)ARRAY_SIZE(names) && !(buttons & (1 << (button - 1)))) {
+        button++;
+      }
+      len = snprintf(buf, sizeof buf, "<%s%sDrag><%d,%d>", mod, names[button - 1], col, row);
+    }
+    break;
+  case 4: {  // scroll
+    int dx = detailed_mouse_param(params, nparams, 8);
+    int dy = detailed_mouse_param(params, nparams, 9);
+    int unit = detailed_mouse_param(params, nparams, 10);
+    // Amounts not yet sent as keys: 120 per wheel click, or pixels.
+    static int acc_x = 0;
+    static int acc_y = 0;
+    int step = unit == 2 ? 40 : 120;
+    bool plain = (mods & (1 | 2 | 4 | 8)) == 0;
+    if (unit == 2 && plain && dy != 0 && tui_smooth_scroll(input->tui_data, row, col, dy)) {
+      dy = 0;
+    }
+    acc_x += dx;
+    acc_y += dy;
+    while (acc_y >= step || acc_y <= -step) {
+      len = snprintf(buf, sizeof buf, "<%sScrollWheel%s><%d,%d>", mod,
+                     acc_y > 0 ? "Down" : "Up", col, row);
+      tinput_enqueue(input, buf, (size_t)len);
+      acc_y -= acc_y > 0 ? step : -step;
+    }
+    while (acc_x >= step || acc_x <= -step) {
+      len = snprintf(buf, sizeof buf, "<%sScrollWheel%s><%d,%d>", mod,
+                     acc_x > 0 ? "Right" : "Left", col, row);
+      tinput_enqueue(input, buf, (size_t)len);
+      acc_x -= acc_x > 0 ? step : -step;
+    }
+    return;
+  }
+  default:  // entering or leaving the window, or a new type
+    return;
+  }
+  if (len > 0 && (size_t)len < sizeof buf) {
+    tinput_enqueue(input, buf, (size_t)len);
+  }
+}
+
 static void handle_unknown_csi(TermInput *input, const TermKeyKey *key)
   FUNC_ATTR_NONNULL_ALL
 {
@@ -674,6 +772,11 @@ static void handle_unknown_csi(TermInput *input, const TermKeyKey *key)
   uint8_t command = cmd & 0xFF;
 
   switch (command) {
+  case 'M':
+    if (initial == '>' && intermediate == 0) {
+      handle_detailed_mouse(input, params, nparams);
+    }
+    break;
   case 'q':
     if (initial == '>' && intermediate == ' ') {
       // Kitty multiple-cursors protocol query response:

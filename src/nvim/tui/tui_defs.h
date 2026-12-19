@@ -12,6 +12,7 @@ typedef enum {
   kTermModeGraphemeClusters = 2027,
   kTermModeThemeUpdates = 2031,
   kTermModeResizeEvents = 2048,
+  kTermModeDetailedMouse = 5523,  ///< kitty: pixel scroll events (smooth scrolling)
 } TermMode;
 
 typedef enum {
