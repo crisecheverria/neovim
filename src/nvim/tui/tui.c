@@ -79,7 +79,7 @@ typedef struct {
 /// pointer: pixel scrolls inside a row only move the region's offset; a scroll
 /// that brings in a new row asks the server to scroll that window by whole rows
 /// (nvim__scroll_at) and its grid_scroll is then sent as a region scroll in
-/// place of the usual line scroll. When scrolling stops, the offset settles
+/// place of the usual line scroll. When scrolling stops, the offset glides
 /// back to zero, so everything else sees a normal screen.
 typedef struct {
   bool supported;  ///< the terminal has mode 5523
@@ -2149,16 +2149,30 @@ static void ss_start(TUIData *tui, int row, int col, int px)
   rpc_send_event(ui_client_channel_id, "nvim__scroll_at", args);
 }
 
+/// Scrolling stopped: glide the offset back to zero, a frame at a time,
+/// easing out. Each step goes towards zero without passing it, so no rows
+/// move and the server is not involved. A new scroll stops the glide.
 static void ss_timer_cb(uv_timer_t *handle)
 {
   TUIData *tui = handle->data;
-  tui->ss.pending = false;
-  tui->ss.queued_px = 0;
-  tui->ss.edge = 0;
-  if (tui->ss.defined && tui->ss.offset != 0) {
-    ss_settle(tui);
-    tui_flush(tui);
+  SmoothScroll *s = &tui->ss;
+  s->pending = false;
+  s->queued_px = 0;
+  s->edge = 0;
+  if (!s->defined || s->offset == 0) {
+    return;
   }
+  int left = abs(s->offset);
+  int step = MAX((left * 3 + 9) / 10, 1);  // 30% of what is left, at least 1px
+  if (step >= left) {
+    ss_settle(tui);  // the last step, and draw the region again
+  } else {
+    int d = s->offset > 0 ? step : -step;
+    ss_out_scroll(tui, d);
+    s->offset -= d;
+    uv_timer_start(&s->timer, ss_timer_cb, 16, 0);
+  }
+  tui_flush(tui);
 }
 
 /// A pixel scroll from the terminal (detailed mouse events) at screen cell
@@ -2178,7 +2192,7 @@ bool tui_smooth_scroll(TUIData *tui, int row, int col, int px)
     }
   }
   uv_timer_stop(&s->timer);
-  uv_timer_start(&s->timer, ss_timer_cb, 150, 0);
+  uv_timer_start(&s->timer, ss_timer_cb, 100, 0);
   if (s->pending && os_hrtime() - s->pend_since > 60 * 1000000) {
     // The server did not scroll (start or end of the buffer, or it redrew
     // the window): give up on that request, and on that direction until
